@@ -1,6 +1,7 @@
 import type { CalibratedScan } from './calibration.js';
 import type { Setup, Strip } from './contract.js';
-import { createField, Reason, writeSample } from './field.js';
+import { createField, Reason, writeIntervalSample, writeSample } from './field.js';
+import { EvidenceKind } from './interval.js';
 
 export interface Overlap {
   index: number;
@@ -44,6 +45,9 @@ export function registerScan(scan: CalibratedScan, setup: Setup, strip: Strip, c
       let mass = 0;
       let total = 0;
       let variance = 0;
+      let lowSum = 0;
+      let highSum = 0;
+      let bounded = false;
       let reason = 0;
       for (const cy of sourceRows) {
         const row = scan.rows[cy.index];
@@ -51,20 +55,31 @@ export function registerScan(scan: CalibratedScan, setup: Setup, strip: Strip, c
           const cause = row.reason[cx.index];
           if (cause) {
             reason |= cause;
-            continue;
           }
+          // kind=0 表示该足迹样本无证据（老标定截尾剔除、遮挡或停用）；
+          // 有区间的截尾样本只在这里按有效交叠计入一次，不会再当作点重复覆盖。
+          if (row.kind[cx.index] === EvidenceKind.None) continue;
           const scale = cx.mass * cy.mass;
           mass += scale;
           total += scale * row.values[cx.index];
           variance += scale * scale * row.variance[cx.index];
+          lowSum += scale * row.low[cx.index];
+          highSum += scale * row.high[cx.index];
+          if (row.kind[cx.index] === EvidenceKind.Bounds) bounded = true;
         }
       }
       if (!mass) {
         field.reason[position] = reason | Reason.Gap;
         continue;
       }
-      writeSample(field, position, total / mass, variance / (mass * mass),
-        Math.min(mass, 1), cameraMask, reason);
+      const coverage = Math.min(mass, 1);
+      if (bounded) {
+        writeIntervalSample(field, position, lowSum / mass, highSum / mass,
+          variance / (mass * mass), coverage, cameraMask, reason);
+      } else {
+        writeSample(field, position, total / mass, variance / (mass * mass),
+          coverage, cameraMask, reason);
+      }
     }
   }
   return {

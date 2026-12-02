@@ -2,7 +2,25 @@ import {
   boolean, finite, identifier, integer, maxColumns, maxPixels, maxRows,
   object, sequence, strict, unique, InputError,
 } from './contract.js';
-import type { Camera, Column, Filter, Setup } from './contract.js';
+import type { Camera, Column, Filter, PhysicalBounds, Setup } from './contract.js';
+
+function readPhysical(value: unknown, field: string): PhysicalBounds | undefined {
+  if (value === undefined || value === null) return undefined;
+  // 规范形式：{"min": 0, "max": 1.2}；也接受 [min, max] 二元数组。
+  if (Array.isArray(value)) {
+    if (value.length !== 2) throw new InputError(field, '物理强度界应为 [min, max] 或对象');
+    const min = finite(value[0], field + '.min', -1e6, 1e6);
+    const max = finite(value[1], field + '.max', -1e6, 1e6);
+    if (max <= min) throw new InputError(field, '物理强度上界必须大于下界');
+    return { min, max };
+  }
+  const data = object(value, field);
+  strict(data, field, ['min', 'max']);
+  const min = data.min === undefined ? 0 : finite(data.min, field + '.min', -1e6, 1e6);
+  const max = finite(data.max, field + '.max', -1e6, 1e6);
+  if (max <= min) throw new InputError(field, '物理强度上界必须大于下界');
+  return { min, max };
+}
 
 function readColumn(value: unknown, field: string): Column {
   const column = object(value, field);
@@ -22,7 +40,10 @@ function readColumn(value: unknown, field: string): Column {
 
 function readCamera(value: unknown, field: string): Camera {
   const camera = object(value, field);
-  strict(camera, field, ['id', 'view', 'columns', 'xOffset', 'xPitch', 'yOffset', 'floor', 'ceiling', 'trust']);
+  strict(camera, field, [
+    'id', 'view', 'columns', 'xOffset', 'xPitch', 'yOffset', 'floor', 'ceiling', 'trust',
+    'physical', 'physicalBounds', 'physicalMin', 'physicalMax',
+  ]);
   const view = camera.view;
   if (view !== 'direct' && view !== 'oblique') {
     throw new InputError(field + '.view', '应为 direct 或 oblique');
@@ -31,6 +52,18 @@ function readCamera(value: unknown, field: string): Camera {
   const ceiling = integer(camera.ceiling, field + '.ceiling', 1, 65535);
   if (ceiling <= floor + 1) {
     throw new InputError(field, '读出上下限必须保留有效计数');
+  }
+  let physical = readPhysical(camera.physical, field + '.physical');
+  if (camera.physicalBounds !== undefined) {
+    physical = readPhysical(camera.physicalBounds, field + '.physicalBounds');
+  }
+  if (camera.physicalMax !== undefined || camera.physicalMin !== undefined) {
+    const min = camera.physicalMin === undefined
+      ? physical?.min ?? 0
+      : finite(camera.physicalMin, field + '.physicalMin', -1e6, 1e6);
+    const max = finite(camera.physicalMax, field + '.physicalMax', -1e6, 1e6);
+    if (max <= min) throw new InputError(field + '.physicalMax', '物理强度上界必须大于下界');
+    physical = { min, max };
   }
   return {
     id: identifier(camera.id, field + '.id'),
@@ -42,6 +75,7 @@ function readCamera(value: unknown, field: string): Camera {
     floor,
     ceiling,
     trust: finite(camera.trust, field + '.trust', 0.01, 10),
+    physical,
   };
 }
 

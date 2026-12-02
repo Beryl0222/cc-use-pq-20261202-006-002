@@ -1,6 +1,7 @@
 import type { Setup } from './contract.js';
-import { createField, Reason, writeSample } from './field.js';
+import { createField, Reason, writeIntervalSample, writeSample } from './field.js';
 import type { Field } from './field.js';
+import { EvidenceKind } from './interval.js';
 
 interface Peer {
   value: number;
@@ -51,6 +52,8 @@ export function residual(source: Field, settings: Setup['background']) {
   const value = createField(source.width, source.rows);
   const base = createField(source.width, source.rows);
   const peerCounts = new Uint8Array(source.values.length);
+  // 中心格有证据但缺少“精确依据”的邻格时置位：即使下界很高也只能待判定。
+  const backgroundPending = new Uint8Array(source.values.length);
   for (let y = 0; y < source.rows; y++) {
     const start = y * source.width;
     for (let x = 0; x < source.width; x++) {
@@ -61,6 +64,8 @@ export function residual(source: Field, settings: Setup['background']) {
       for (let j = low; j <= high; j++) {
         const peer = start + j;
         if (j === x || !source.available[peer]) continue;
+        // 背景只能由精确值邻格估计；仅提供上下界的邻格不进入裁剪背景。
+        if (source.kind[peer] !== EvidenceKind.Point) continue;
         peers.push({
           value: source.values[peer],
           variance: source.variance[peer],
@@ -73,16 +78,25 @@ export function residual(source: Field, settings: Setup['background']) {
         writeSample(base, index, fit.level, fit.noise, fit.coverage, 0);
       } else {
         base.reason[index] = Reason.Background;
+        if (source.available[index]) backgroundPending[index] = 1;
       }
       if (!fit || !source.available[index]) {
         value.reason[index] = source.reason[index] | (fit ? 0 : Reason.Background);
         value.coverage[index] = source.coverage[index];
         continue;
       }
-      writeSample(value, index, source.values[index] - fit.level,
-        source.variance[index] + fit.noise, Math.min(source.coverage[index], fit.coverage),
-        source.cameras[index], source.reason[index]);
+      const variance = source.variance[index] + fit.noise;
+      const coverage = Math.min(source.coverage[index], fit.coverage);
+      if (source.kind[index] === EvidenceKind.Bounds) {
+        // 背景水平是精确邻格的点估计；保守区间端点整体减去该水平。
+        writeIntervalSample(value, index,
+          source.low[index] - fit.level, source.high[index] - fit.level,
+          variance, coverage, source.cameras[index], source.reason[index]);
+      } else {
+        writeSample(value, index, source.values[index] - fit.level,
+          variance, coverage, source.cameras[index], source.reason[index]);
+      }
     }
   }
-  return { base, value, peerCounts };
+  return { base, value, peerCounts, backgroundPending };
 }

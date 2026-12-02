@@ -1,16 +1,27 @@
-import type { Field } from './field.js';
 import type { TruthMark } from './contract.js';
 import type { Region } from './regions.js';
 import { intersection } from './regions.js';
 import type { Response } from './response.js';
+import { Reason } from './field.js';
+import { DualCode, ResponseVerdict } from './interval.js';
+
+export type MarkStatus = 'matched' | 'missed' | 'unobservable' | 'pending' | 'conflicted';
+
+export interface MarkCellCounts {
+  certain: number;
+  possible: number;
+  conflict: number;
+  backgroundPending: number;
+}
 
 export interface MarkResult {
   mark: string;
-  status: 'matched' | 'missed' | 'unobservable';
+  status: MarkStatus;
   region: string | null;
   overlap: number | null;
   availablePixels: number;
   totalPixels: number;
+  cellCounts?: MarkCellCounts;
 }
 
 interface Candidate {
@@ -32,12 +43,21 @@ export interface Metrics {
   matched: number;
   missed: number;
   unobservable: number;
+  pending: number;
+  conflicted: number;
   unmatchedRegions: string[];
   recall: number | null;
   marks: MarkResult[];
 }
 
-function prefixAvailability(field: Field): Uint32Array {
+export interface MeasureOptions {
+  /** 新标定区间模式：启用待判定/必冲突的细分真值状态。 */
+  interval?: boolean;
+  /** 共识阶段每格双光路判定（DualCode），与响应网格同形。 */
+  dual?: Uint8Array;
+}
+
+function prefixAvailability(field: Response['field']): Uint32Array {
   const stride = field.width + 1;
   const prefix = new Uint32Array(stride * (field.rows + 1));
   for (let y = 0; y < field.rows; y++) {
@@ -109,7 +129,24 @@ function allocate(marks: MarkCandidates[], regionCount: number) {
   return { chosen, assigned };
 }
 
-export function measure(response: Response, regions: Region[], truth: TruthMark[]): Metrics {
+function countMarkCells(response: Response, dual: Uint8Array | undefined, mark: TruthMark): MarkCellCounts {
+  const counts: MarkCellCounts = { certain: 0, possible: 0, conflict: 0, backgroundPending: 0 };
+  const { field, verdicts } = response;
+  for (let y = mark.y[0]; y < mark.y[1]; y++) {
+    for (let x = mark.x[0]; x < mark.x[1]; x++) {
+      const i = y * field.width + x;
+      if (verdicts && verdicts[i] >= ResponseVerdict.CertainWeak) counts.certain++;
+      if (verdicts && verdicts[i] === ResponseVerdict.Possible) counts.possible++;
+      if (dual && dual[i] === DualCode.Conflict) counts.conflict++;
+      if (field.reason[i] & Reason.Background) counts.backgroundPending++;
+    }
+  }
+  return counts;
+}
+
+export function measure(
+  response: Response, regions: Region[], truth: TruthMark[], options: MeasureOptions = {},
+): Metrics {
   const marks = truth.filter(mark => mark.filter === response.filter.name);
   const prefix = marks.length ? prefixAvailability(response.field) : new Uint32Array();
   const candidates = marks.map(mark => inspectMark(mark, regions, prefix, response.field.width + 1));
@@ -117,13 +154,42 @@ export function measure(response: Response, regions: Region[], truth: TruthMark[
   let matched = 0;
   let missed = 0;
   let unobservable = 0;
+  let pending = 0;
+  let conflicted = 0;
   const results = candidates.map(({ mark, available, size }, i): MarkResult => {
     const edge = chosen[i];
-    let status: MarkResult['status'];
     if (edge) {
       matched++;
-      status = 'matched';
-    } else if (available >= Math.ceil(size / 2)) {
+      return {
+        mark: mark.id, status: 'matched', region: regions[edge.region].id,
+        overlap: edge.overlap, availablePixels: available, totalPixels: size,
+      };
+    }
+    // 老标定/无区间响应：严格沿用旧三分法，历史材料结论不变。
+    if (!options.interval) {
+      let status: MarkStatus;
+      if (available >= Math.ceil(size / 2)) {
+        missed++;
+        status = 'missed';
+      } else {
+        unobservable++;
+        status = 'unobservable';
+      }
+      return {
+        mark: mark.id, status, region: null, overlap: null,
+        availablePixels: available, totalPixels: size,
+      };
+    }
+    const counts = countMarkCells(response, options.dual, mark);
+    const half = Math.ceil(size / 2);
+    let status: MarkStatus;
+    if (counts.conflict >= half) {
+      conflicted++;
+      status = 'conflicted';
+    } else if (counts.possible >= half || counts.backgroundPending >= half) {
+      pending++;
+      status = 'pending';
+    } else if (available >= half) {
       missed++;
       status = 'missed';
     } else {
@@ -131,12 +197,8 @@ export function measure(response: Response, regions: Region[], truth: TruthMark[
       status = 'unobservable';
     }
     return {
-      mark: mark.id,
-      status,
-      region: edge ? regions[edge.region].id : null,
-      overlap: edge?.overlap ?? null,
-      availablePixels: available,
-      totalPixels: size,
+      mark: mark.id, status, region: null, overlap: null,
+      availablePixels: available, totalPixels: size, cellCounts: counts,
     };
   });
   const observable = matched + missed;
@@ -146,6 +208,8 @@ export function measure(response: Response, regions: Region[], truth: TruthMark[
     matched,
     missed,
     unobservable,
+    pending,
+    conflicted,
     unmatchedRegions: regions.filter((_, i) => assigned[i] < 0).map(region => region.id),
     recall: observable === 0 ? null : matched / observable,
     marks: results,

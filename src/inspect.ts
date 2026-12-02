@@ -5,20 +5,25 @@ import { registerScan } from './projection.js';
 import { fuse } from './fusion.js';
 import { residual } from './background.js';
 import { response } from './response.js';
-import { labelRegions } from './regions.js';
+import { labelPendingRegions, labelRegions } from './regions.js';
 import { measure } from './metrics.js';
 import { point, summarize, Reason } from './field.js';
 import type { Field } from './field.js';
+import { dualName, kindName, verdictName, DualCode, EvidenceKind } from './interval.js';
 
 export interface Stage {
   field: Field;
   unit: 'intensity' | 'residual';
   score?: Float64Array;
+  scoreLow?: Float64Array;
+  scoreHigh?: Float64Array;
   peers?: Uint8Array;
+  dual?: Uint8Array;
+  verdicts?: Uint8Array;
 }
 
 function seamProfile(
-  direct: Field, oblique: Field, consensus: Field,
+  direct: Field, oblique: Field, consensus: Field, dual: Uint8Array,
 ) {
   const columns = [];
   for (let x = 0; x < consensus.width; x++) {
@@ -26,6 +31,8 @@ function seamProfile(
     let obliqueOnly = 0;
     let agreed = 0;
     let disputed = 0;
+    let ambiguous = 0;
+    let bounded = 0;
     let unavailable = 0;
     let changes = 0;
     let mask = 0;
@@ -44,17 +51,22 @@ function seamProfile(
         if (direct.available[i] && oblique.available[i]) agreed++;
         else if (direct.available[i]) directOnly++;
         else obliqueOnly++;
+        if (dual[i] === DualCode.Ambiguous) ambiguous++;
+        if (consensus.kind[i] === EvidenceKind.Bounds) bounded++;
         if (mask && mask !== consensus.cameras[i]) changes++;
         mask = consensus.cameras[i];
       }
     }
-    columns.push({ x, directOnly, obliqueOnly, agreed, disputed, unavailable, changes, longestGap });
+    columns.push({ x, directOnly, obliqueOnly, agreed, disputed, ambiguous, bounded, unavailable, changes, longestGap });
   }
   return columns;
 }
 
 export function inspect(setup: Setup, strip: Strip) {
   if (setup.id !== strip.setup) throw new InputError('strip.setup', '片段与标定不匹配');
+  // 只有显式声明物理强度界的新标定才启用区间/待判定细分；
+  // 老标定与无截尾材料走原算法，数值与结论保持可复核。
+  const intervalEnabled = setup.cameras.some(camera => camera.physical !== undefined);
   const calibrated = setup.cameras.flatMap((camera, index) => {
     const scan = strip.scans.find(item => item.camera === camera.id);
     if (!scan) return [];
@@ -70,23 +82,34 @@ export function inspect(setup: Setup, strip: Strip) {
   }
   stages.set('direct', { field: fusion.views.direct, unit: 'intensity' });
   stages.set('oblique', { field: fusion.views.oblique, unit: 'intensity' });
-  stages.set('consensus', { field: fusion.consensus, unit: 'intensity' });
+  stages.set('consensus', {
+    field: fusion.consensus, unit: 'intensity', dual: fusion.dual,
+  });
   stages.set('background', { field: difference.base, unit: 'intensity', peers: difference.peerCounts });
   stages.set('residual', { field: difference.value, unit: 'residual', peers: difference.peerCounts });
   const responses = setup.filters.map(filter => {
     const result = response(difference.value, filter);
-    stages.set('response:' + filter.name, { field: result.field, unit: 'residual', score: result.standardized });
+    stages.set('response:' + filter.name, {
+      field: result.field, unit: 'residual', score: result.standardized,
+      scoreLow: result.scoreLow, scoreHigh: result.scoreHigh, verdicts: result.verdicts,
+    });
     const regions = labelRegions(result);
+    const pendingRegions = labelPendingRegions(result);
+    const measurement = measure(result, regions, strip.truth, {
+      interval: intervalEnabled, dual: fusion.dual,
+    });
     return {
       name: filter.name,
       direction: filter.direction,
       regions,
-      measurement: measure(result, regions, strip.truth),
+      pendingRegions,
+      measurement,
     };
   });
   const report = {
     setup: setup.id,
     strip: strip.id,
+    intervalMode: intervalEnabled,
     grid: { width: setup.width, rows: strip.rows, firstTick: strip.firstTick, stride: setup.stride },
     cameraBits: setup.cameras.map((camera, index) => ({ id: camera.id, view: camera.view, bit: 1 << index })),
     cameras: calibrated.map(({ counts, aligned }) => ({
@@ -95,7 +118,8 @@ export function inspect(setup: Setup, strip: Strip) {
     opticalAgreement: {
       paired: fusion.paired,
       disputed: fusion.conflicting,
-      columns: seamProfile(fusion.views.direct, fusion.views.oblique, fusion.consensus),
+      ambiguous: fusion.ambiguous,
+      columns: seamProfile(fusion.views.direct, fusion.views.oblique, fusion.consensus, fusion.dual),
     },
     stages: [...stages].map(([name, entry]) => ({ name, ...summarize(entry.field) })),
     responses,
@@ -136,8 +160,13 @@ export function tile(result: Inspection, name: string, rawWindow: unknown) {
       const i = y * field.width + x;
       cells.push({
         ...point(field, x, y),
+        kind: kindName(field.available[i] ? field.kind[i] : 0),
         tick: result.report.grid.firstTick + y * result.report.grid.stride,
         score: field.available[i] ? stage.score?.[i] ?? null : null,
+        scoreLow: stage.scoreLow !== undefined && field.available[i] ? stage.scoreLow[i] : null,
+        scoreHigh: stage.scoreHigh !== undefined && field.available[i] ? stage.scoreHigh[i] : null,
+        verdict: stage.verdicts !== undefined ? verdictName(stage.verdicts[i]) : null,
+        dual: stage.dual !== undefined ? dualName(stage.dual[i]) : null,
         backgroundPeers: stage.peers?.[i] ?? null,
       });
     }

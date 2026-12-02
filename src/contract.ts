@@ -8,6 +8,13 @@ export interface Column {
   enabled: boolean;
 }
 
+export interface PhysicalBounds {
+  /** 计数器可验算的物理强度下界（标定强度坐标，缺省按 0 处理）。 */
+  min: number;
+  /** 计数器可验算的物理强度上界（标定强度坐标），用于把高截尾闭成保守区间。 */
+  max: number;
+}
+
 export interface Camera {
   id: string;
   view: View;
@@ -18,6 +25,11 @@ export interface Camera {
   floor: number;
   ceiling: number;
   trust: number;
+  /**
+   * 新标定可选：声明后，读出上下限处的截尾计数翻译为保守区间参与计算；
+   * 缺省时完全沿用老标定的“截尾即剔除”用法，历史结果保持可复核。
+   */
+  physical?: PhysicalBounds;
 }
 
 export interface Filter {
